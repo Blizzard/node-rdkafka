@@ -674,6 +674,11 @@ KafkaConsumerConsumeLoop::~KafkaConsumerConsumeLoop() {}
 void KafkaConsumerConsumeLoop::Close() {
   m_looping = false;
   uv_thread_join(&thread_event_loop);
+
+  // Nothing can hand over a message once the loop is joined, so free the ones
+  // it already did before the client is destroyed: they keep broker
+  // references, and the destroy waits for those to be released.
+  DestroyPendingMessages();
 }
 
 void KafkaConsumerConsumeLoop::Execute(const ExecutionMessageBus& bus) {
