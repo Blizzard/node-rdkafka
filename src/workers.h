@@ -133,6 +133,26 @@ class MessageWorker : public ErrorAwareWorker {
     uv_close(reinterpret_cast<uv_handle_t*>(m_async), AsyncClose_);
   }
 
+  /**
+   * @brief Delete the messages the worker thread handed over but that were
+   *        never dispatched to JavaScript.
+   *
+   * A message keeps the librdkafka response buffer it came from alive, and
+   * that buffer keeps its broker alive, so a message left in this queue makes
+   * rd_kafka_destroy() wait for a reference that is only released after the
+   * destroy returns.
+   */
+  void DestroyPendingMessages() {
+    std::vector<RdKafka::Message*> pending;
+    {
+      scoped_mutex_lock lock(m_async_lock);
+      pending.swap(m_asyncdata);
+    }
+
+    for (size_t i = 0; i < pending.size(); i++)
+      delete pending[i];
+  }
+
  private:
   void Execute() {
     ExecutionMessageBus message_bus(this);

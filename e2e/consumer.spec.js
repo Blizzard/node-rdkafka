@@ -12,9 +12,10 @@ var crypto = require('crypto');
 var eventListener = require('./listener');
 
 var KafkaConsumer = require('../').KafkaConsumer;
+var Producer = require('../').Producer;
 
 var kafkaBrokerList = process.env.KAFKA_HOST || 'localhost:9092';
-var topic = 'test';
+var topic = process.env.KAFKA_TOPIC || 'test';
 
 describe('Consumer', function() {
   var gcfg;
@@ -382,5 +383,98 @@ describe('Consumer', function() {
         eventListener(consumer);
       });
     });
+  });
+});
+
+describe('Consumer disconnect with messages still queued', function() {
+  this.timeout(120000);
+
+  // The consume loop hands messages to a queue that JavaScript drains. The
+  // client used to be destroyed while that queue still held one: the message
+  // kept its librdkafka response buffer, the buffer kept the broker, and the
+  // destroy waited in the join of the broker threads for a broker refcount
+  // that only the destroy itself could release. Several rounds, because the
+  // queue has to still hold something at the moment of the close, and that is
+  // exactly what made the hang intermittent.
+  var rounds = 5;
+
+  function runRound(round, done) {
+    var producer = new Producer({
+      'client.id': 'kafka-test',
+      'metadata.broker.list': kafkaBrokerList
+    });
+
+    producer.connect({}, function(err) {
+      t.ifError(err);
+
+      for (var i = 0; i < 100; i++) {
+        producer.produce(topic, 0, Buffer.from('queued-' + round + '-' + i));
+      }
+
+      producer.flush(10000, function() {
+        producer.disconnect(function() {
+          var consumer = new KafkaConsumer({
+            'bootstrap.servers': kafkaBrokerList,
+            'group.id': 'kafka-mocha-grp-' + crypto.randomBytes(20).toString('hex'),
+            'enable.auto.commit': false
+          }, {'auto.offset.reset': 'earliest'});
+          var settled = false;
+
+          // A blocked destroy runs off the main thread, so a timer still
+          // fires: without this the suite would hang instead of failing.
+          var guard = setTimeout(function() {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            done(new Error('disconnect did not answer: the client is stuck in rd_kafka_destroy'));
+          }, 30000);
+
+          consumer.connect({}, function(err) {
+            t.ifError(err);
+            consumer.assign([{topic: topic, partition: 0, offset: 0}]);
+            consumer.consume();
+          });
+
+          consumer.once('data', function() {
+            // The close is deferred a turn on purpose: closing from inside the
+            // dispatch callback runs while the loop is still polling, which
+            // librdkafka does not survive. An application closes a page, not a
+            // callback, so this is the shape being tested.
+            setImmediate(function() {
+              consumer.unassign();
+              consumer.disconnect(function() {
+                if (settled) {
+                  return;
+                }
+                settled = true;
+                clearTimeout(guard);
+                t.equal(consumer.isConnected(), false, 'the client is gone once the close answers');
+                done();
+              });
+            });
+          });
+
+          eventListener(consumer);
+        });
+      });
+    });
+  }
+
+  it('answers the disconnect when messages are queued for dispatch', function(done) {
+    var round = 0;
+
+    (function next() {
+      if (round === rounds) {
+        return done();
+      }
+
+      runRound(round++, function(err) {
+        if (err) {
+          return done(err);
+        }
+        next();
+      });
+    })();
   });
 });
